@@ -48,6 +48,7 @@ class GPTConfig:
     top_k: int = 2
     aux_loss_coef: float = 0.01
     rope_base: float = 10000.0
+    qk_gain: bool = False   # learnable gain after QK-norm; helps sharp lookups when heads are small
 
 
 # -----------------------------------------------------------------------------
@@ -79,12 +80,16 @@ class Attention(nn.Module):
         self.head_dim = cfg.n_embd // cfg.n_head
         self.qkv = nn.Linear(cfg.n_embd, 3 * cfg.n_embd, bias=False)
         self.proj = nn.Linear(cfg.n_embd, cfg.n_embd, bias=False)
+        # QK-norm caps attention logits at sqrt(head_dim); a gain lets the model sharpen them
+        self.gain = nn.Parameter(torch.ones(self.head_dim)) if cfg.qk_gain else None
 
     def forward(self, x, cos, sin, kv=None):
         B, T, C = x.shape
         q, k, v = self.qkv(x).split(C, dim=2)
         q, k, v = (t.view(B, T, self.n_head, self.head_dim).transpose(1, 2) for t in (q, k, v))
         q, k = norm(q), norm(k)                                   # QK-norm: keeps logits sane across loops
+        if self.gain is not None:
+            q = q * self.gain
         q, k = apply_rope(q, cos, sin), apply_rope(k, cos, sin)
         if kv is not None:                                        # KV cache: [k, v] slot for this layer call
             if kv[0] is not None:
@@ -185,6 +190,8 @@ class LoopedGPT(nn.Module):
                 std = 0.02 / math.sqrt(2 * eff_depth)
             torch.nn.init.normal_(p, mean=0.0, std=std)
 
+    record_states = False  # set True to keep the hidden state after every core block call in self.states
+
     def num_params(self):
         return sum(p.numel() for p in self.parameters())
 
@@ -218,6 +225,7 @@ class LoopedGPT(nn.Module):
             n_loops = self.sample_loops() if self.training else cfg.n_loops
         n_nograd = max(0, n_loops - cfg.bptt_loops) if self.training else 0
         h = torch.zeros_like(e)                        # initial latent state
+        self.states = []
         self.loops_used = 0
         for i in range(n_loops):
             with torch.set_grad_enabled(torch.is_grad_enabled() and i >= n_nograd):
@@ -225,6 +233,8 @@ class LoopedGPT(nn.Module):
                 h = self.adapter(torch.cat([h, e], dim=-1))
                 for block in self.core:
                     h, a = block(h, cos, sin, kv()); aux, n_aux = aux + a, n_aux + 1
+                    if self.record_states:                # for probing experiments
+                        self.states.append(h.detach())
             self.loops_used = i + 1
             # early exit once the state stops moving (a fixed point). Batch-level here;
             # a production version would halt per token.

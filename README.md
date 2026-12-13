@@ -70,6 +70,33 @@ The mixture-of-experts run was stable over this short run. Loss fell smoothly, g
 
 Generation uses a KV cache, which stores each layer's keys and values so earlier tokens are not recomputed. Each loop of the core needs its own cache entry, because each loop sees a different hidden state. In our tests the cache made generation 2 to 3 times faster at a 64-token context and about 8 times faster at 600 tokens, with identical output.
 
+## Experiment: hidden hops
+
+Looped models have raised a safety question. Much of today's monitoring reads a model's written reasoning, its chain of thought. Looping lets a model do more reasoning inside its hidden state, where nothing is written down. Two concerns follow. A model trained at a few loops might run many more at test time and reason more deeply than anyone checked. And if that reasoning lives in the hidden state, can we still read it?
+
+At this scale we can't say anything about frontier models. We can test the mechanism on a task where we know every intermediate step.
+
+**Setup.** Each sequence lists a random cycle over 16 nodes, one token per entry ("a points to f"), followed by queries ("start at a"). Run for r loops, the model must answer with the node r hops away, in a single token, with no written steps. The model is one shared transformer layer with no fixed layers around it, so every hop has to happen inside the loop. We train it on chains of 1 to 4 hops only.
+
+```
+uv run experiments/hidden_hops.py train --seed 0
+experiments/run_all.sh        # five seeds and both figures, about 20 minutes on two CPU cores
+```
+
+**Result 1: more loops solve longer chains than it ever trained on.** Run for 12 loops, the model follows 12-hop chains perfectly, three times deeper than anything it saw in training. Four of five seeds learned the task within 3,000 steps. The fifth was still on the plateau these tasks start with when training ended. It escaped late and had not yet learned even single hops reliably.
+
+![Accuracy by chain length](experiments/figures/depth.png)
+
+**Result 2: each hidden step is readable.** We fit a linear probe, a single linear layer, to the hidden state after each loop and ask it for the node after j hops. After loop t, the state holds the current node (hop t) perfectly and the previous one partly. It holds nothing about hops not yet taken. The pattern holds at every loop out to 12, well past the training range.
+
+![Probe accuracy by loop and hop](experiments/figures/probes.png)
+
+**What this shows.** Hidden serial depth is not fixed by training. A model that learns a repeatable step can take many more steps at test time, invisibly to anyone reading its output. In this case the steps stayed legible to a simple probe, even past the training range.
+
+**What it doesn't show.** The task is built so that one hop per loop is the natural solution. Legibility may come from that design rather than from looping itself. Real models are not forced into one clean step per loop, and nothing here says how they organise their hidden computation. Our probes also needed the true intermediate nodes as labels, which we rarely have for real reasoning. Finally, nothing here involves written reasoning, training pressure against a monitor, or deception.
+
+**What didn't work.** Two earlier designs put the hop count in the question and let the model decide how many loops to use. With a fixed layer before and after the loop, those layers did the hops themselves and the loop learned to do nothing: accuracy was identical from 1 loop to 16. With the fixed layers removed, the model couldn't learn to count hops and stop in our training budget. Small models also sat at chance on the lookup until we built each entry's embedding from shared parts (source node plus target node). The experiment uses `qk_gain`, a learnable scale after QK-norm, which helps small attention heads make sharp lookups.
+
 ## Limitations
 
 - Early exit (`exit_tol`) stops looping once the hidden state stops changing. It is decided for the whole batch rather than per token, and it cannot be used with the KV cache.
