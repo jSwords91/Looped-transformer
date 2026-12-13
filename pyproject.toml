@@ -1,0 +1,7 @@
+[project]
+name = "looped-transformer"
+version = "0.1.0"
+description = "A small nanoGPT-style looped transformer"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = ["numpy", "torch>=2.4"]
