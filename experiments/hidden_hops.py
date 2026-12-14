@@ -248,7 +248,7 @@ def cmd_plot(args):
     ax.set_xlabel("hops in the chain (= loops run)")
     ax.set_ylabel("accuracy")
     ax.grid(axis="y", color=GRID, lw=0.8); ax.set_axisbelow(True)
-    ax.set_title("Extra loops at test time solve longer chains", loc="left", color=INK, fontsize=11)
+    ax.set_title("Accuracy by chain length, running one loop per hop", loc="left", color=INK, fontsize=11)
     fig.text(0.01, -0.06, "One shared layer, answering in one token with no written steps.\n"
              + note + ".", color=MUTED, fontsize=8.5)
     fig.tight_layout()
@@ -269,7 +269,7 @@ def cmd_plot(args):
     ax.set_xticks(hops); ax.set_yticks(hops)
     ax.set_xlabel("hidden state after loop")
     ax.set_ylabel("node the probe is asked for (after j hops)")
-    ax.set_title("Each loop's step is readable from the hidden state", loc="left", color=INK, fontsize=11, pad=18)
+    ax.set_title("Linear probe accuracy on the hidden state", loc="left", color=INK, fontsize=11, pad=18)
     for s in ax.spines.values():
         s.set_visible(False)
     cb = fig.colorbar(im, ax=ax, fraction=0.046, pad=0.03)

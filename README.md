@@ -1,10 +1,8 @@
 # looped-transformer
 
-A small GPT that gets its depth by running the same layers more than once.
+A small GPT in which a block of layers in the middle runs several times in a row, with the same weights each time. You can change the number of runs (loops) when you sample, without retraining.
 
-A normal transformer passes each token through every layer once. Here, a block of shared layers in the middle runs several times in a row. The weights stay the same on every pass. The hidden state does not, so each pass does new work. You can also choose how many passes to run when you sample, without retraining.
-
-The code is one file, `looped_gpt.py`, in the spirit of nanoGPT.
+The model and training code are in one file, `looped_gpt.py`, written in the style of nanoGPT.
 
 ## Architecture
 
@@ -20,19 +18,17 @@ The core is the looped part. On each loop it takes the current state `h` and the
 h = Core(Adapter([h, e]))
 ```
 
-Feeding `e` back in on every loop stops the state from drifting away from the input. The adapter is one linear layer that mixes the two.
+The adapter is one linear layer. Passing `e` in on every loop keeps the original input available to each loop.
 
-The layers themselves are standard: RMSNorm, rotary position embeddings, QK-norm, SwiGLU MLPs, no biases, and tied input and output embeddings. With `--n_experts`, each MLP becomes a top-k mixture of experts with a load-balancing loss.
+The layers use RMSNorm, rotary position embeddings, QK-norm, SwiGLU MLPs, no biases, and tied input and output embeddings. With `--n_experts`, each MLP is replaced by a top-k mixture of experts with a load-balancing loss.
 
 ## Training
 
-A few choices make the loop count something you can change at inference.
+- The number of loops changes from step to step. Each step draws it from a Poisson distribution around `n_loops`, so the model is trained to work at more than one depth.
+- Gradients only flow through the last `bptt_loops` loops. Earlier loops run without storing activations, so memory use does not grow with the number of loops.
+- `--loop_warmup N` starts training at about one loop and increases to `n_loops` over the first N steps, which makes early steps cheaper.
 
-- The number of loops is random during training. Each step draws it from a Poisson distribution around `n_loops`. A model trained at one fixed depth tends to break at other depths.
-- Gradients only flow through the last `bptt_loops` loops. Earlier loops run without storing activations, so memory does not grow with loop count.
-- `--loop_warmup N` starts training near one loop and ramps up to `n_loops` over N steps. Early steps are cheaper, and the model is mostly learning surface statistics then anyway.
-
-Each evaluation reports validation loss at several loop counts, so you can watch how extra loops help as training goes on.
+Each evaluation reports validation loss at several loop counts.
 
 ## Quickstart
 
@@ -51,55 +47,84 @@ For the mixture-of-experts version:
 uv run looped_gpt.py --data input.txt --n_experts 8 --out moe.pt
 ```
 
-The defaults train a model of about 7M parameters. That is slow on a CPU. For a quick run, try `--n_embd 128 --n_head 4 --block_size 64 --batch_size 32 --steps 1500 --lr 2e-3`.
+The defaults train a model of about 7M parameters, which is slow on a CPU. For a quick run, use `--n_embd 128 --n_head 4 --block_size 64 --batch_size 32 --steps 1500 --lr 2e-3`.
 
-`sample.py` uses the same random seed for every loop count. The samples start out identical and only split where extra loops change a prediction.
+`sample.py` uses the same random seed for every loop count, so differences between samples come from the loop count.
 
-## What to expect
+## Results on Shakespeare
 
-We trained the quick configuration above for 1,500 steps on CPU: 1 prelude layer, 2 core layers, 1 coda layer, and 4 loops on average. Validation loss at different loop counts:
+We trained the quick configuration for 1,500 steps on a CPU, with 1 prelude layer, 2 core layers, 1 coda layer and 4 loops on average. Validation loss:
 
 | Model | 1 loop | 4 loops | 8 loops |
 |---|---|---|---|
 | Dense, 0.9M params | 1.652 | 1.621 | 1.621 |
 | 8 experts, top-2, 2.7M params | 1.642 | 1.612 | 1.612 |
 
-Going from one loop to two helps, and the gain stops at about four. Eight loops is twice the training average, and the loss does not get worse there. Predicting Shakespeare one character at a time does not need many steps of reasoning, so you should see bigger gaps on tasks such as arithmetic or multi-hop lookups.
+Loss improved from 1 to 4 loops and stayed the same at 8. Character-level Shakespeare probably needs few sequential steps, so this is a small effect.
 
-The mixture-of-experts run was stable over this short run. Loss fell smoothly, gradient norms settled around 0.5, and no expert collapsed. That is weak evidence for longer or larger runs.
+In the mixture-of-experts run, loss fell without spikes, gradient norms settled around 0.5, and every expert kept receiving tokens. The run was short, so this says little about longer or larger runs.
 
-Generation uses a KV cache, which stores each layer's keys and values so earlier tokens are not recomputed. Each loop of the core needs its own cache entry, because each loop sees a different hidden state. In our tests the cache made generation 2 to 3 times faster at a 64-token context and about 8 times faster at 600 tokens, with identical output.
+Generation uses a KV cache, which stores each layer's keys and values so earlier tokens are not recomputed. Each loop of the core has its own cache entry, because each loop sees a different hidden state. The cache made generation 2 to 3 times faster at a 64-token context and about 8 times faster at 600 tokens, with identical output.
 
 ## Experiment: hidden hops
 
-Looped models have raised a safety question. Much of today's monitoring reads a model's written reasoning, its chain of thought. Looping lets a model do more reasoning inside its hidden state, where nothing is written down. Two concerns follow. A model trained at a few loops might run many more at test time and reason more deeply than anyone checked. And if that reasoning lives in the hidden state, can we still read it?
+### Why
 
-At this scale we can't say anything about frontier models. We can test the mechanism on a task where we know every intermediate step.
+Some AI safety work relies on reading a model's written reasoning. A looped model can do more computation in its hidden state before writing anything. We wanted to check two things on a toy problem:
 
-**Setup.** Each sequence lists a random cycle over 16 nodes, one token per entry ("a points to f"), followed by queries ("start at a"). Run for r loops, the model must answer with the node r hops away, in a single token, with no written steps. The model is one shared transformer layer with no fixed layers around it, so every hop has to happen inside the loop. We train it on chains of 1 to 4 hops only.
+1. If a model is trained with a few loops, can it run more loops at test time and solve problems that need more steps?
+2. Can a simple probe read the intermediate steps from the hidden state?
+
+### What we did
+
+1. **Task.** Each sequence lists a random cycle over 16 nodes, one token per entry ("a points to f"). It then has 8 queries of the form "start at a". The model answers each query with a single token. There are no intermediate tokens in the sequence.
+2. **Rule.** When the model is run for r loops, the correct answer is the node r hops from the start. So the number of hops is set by the number of loops, not by the query.
+3. **Model.** One shared transformer layer (83K parameters), looped. There are no prelude or coda layers, so all hops have to happen inside the loop.
+4. **Training.** Each training step picks r between 1 and 4 and trains on r-hop answers. Training runs for 3,000 steps. We trained 5 seeds.
+5. **Depth test.** We ran each trained model for 1 to 12 loops and measured accuracy on the matching 1- to 12-hop answers. Hops 5 to 12 never appear in training.
+6. **Probe test.** We ran each model for 12 loops and saved the hidden state at the query tokens after every loop. For each loop t and hop j, we trained a linear classifier (a probe) on 4,800 states to predict the node after j hops, and measured its accuracy on 1,200 held-out states. Chance is 1 in 16.
+
+To reproduce:
 
 ```
 uv run experiments/hidden_hops.py train --seed 0
-experiments/run_all.sh        # five seeds and both figures, about 20 minutes on two CPU cores
+experiments/run_all.sh        # all five seeds and both figures, about 20 minutes on two CPU cores
 ```
 
-**Result 1: more loops solve longer chains than it ever trained on.** Run for 12 loops, the model follows 12-hop chains perfectly, three times deeper than anything it saw in training. Four of five seeds learned the task within 3,000 steps. The fifth was still on the plateau these tasks start with when training ended. It escaped late and had not yet learned even single hops reliably.
+### Results
+
+Four of the five seeds learned the task. Seed 4 was still learning when training stopped and had 68% accuracy on 1-hop answers. We report it separately and leave it out of the averages.
+
+**Depth.** The four seeds that learned the task were 100% accurate at every chain length from 1 to 12 hops. The model was trained on up to 4 hops, so running more loops let it answer chains three times longer.
 
 ![Accuracy by chain length](experiments/figures/depth.png)
 
-**Result 2: each hidden step is readable.** We fit a linear probe, a single linear layer, to the hidden state after each loop and ask it for the node after j hops. After loop t, the state holds the current node (hop t) perfectly and the previous one partly. It holds nothing about hops not yet taken. The pattern holds at every loop out to 12, well past the training range.
+**Probes.** After loop t, a probe could read the node after t hops and the node after t − 1 hops with 100% accuracy, and the node after t − 2 hops with about 60% accuracy. Probes for nodes three or more hops back, and for hops not yet taken, were at or near chance (6 to 10%). This was the same at every loop up to 12, including loops 5 to 12, which the model never ran in training.
 
 ![Probe accuracy by loop and hop](experiments/figures/probes.png)
 
-**What this shows.** Hidden serial depth is not fixed by training. A model that learns a repeatable step can take many more steps at test time, invisibly to anyone reading its output. In this case the steps stayed legible to a simple probe, even past the training range.
+### What this means
 
-**What it doesn't show.** The task is built so that one hop per loop is the natural solution. Legibility may come from that design rather than from looping itself. Real models are not forced into one clean step per loop, and nothing here says how they organise their hidden computation. Our probes also needed the true intermediate nodes as labels, which we rarely have for real reasoning. Finally, nothing here involves written reasoning, training pressure against a monitor, or deception.
+In this setup, a model trained to take up to 4 hidden steps took 12 when run for 12 loops, and each step could be read from the hidden state with a linear probe.
 
-**What didn't work.** Two earlier designs put the hop count in the question and let the model decide how many loops to use. With a fixed layer before and after the loop, those layers did the hops themselves and the loop learned to do nothing: accuracy was identical from 1 loop to 16. With the fixed layers removed, the model couldn't learn to count hops and stop in our training budget. Small models also sat at chance on the lookup until we built each entry's embedding from shared parts (source node plus target node). The experiment uses `qk_gain`, a learnable scale after QK-norm, which helps small attention heads make sharp lookups.
+These results are limited:
+
+- The task is designed so that one hop per loop is the obvious solution. A larger model trained on ordinary text has no such structure, and its hidden steps may be harder to read.
+- The probes were trained with the correct intermediate nodes as labels. For real reasoning, those labels are usually not available.
+- The model is tiny and the task is synthetic. Nothing here tests written reasoning, training against a monitor, or deception.
+
+### What didn't work
+
+We tried two other designs first.
+
+- **Hop count in the query, with a prelude and coda.** The query said how many hops to take, and the model could use any number of loops. The prelude, core and coda each learned to do one hop, and the loop added nothing: accuracy was the same from 1 to 16 loops, and chains longer than 3 hops failed.
+- **Hop count in the query, no prelude or coda.** The model did not learn to count hops and stop within our training budget.
+
+Two changes were also needed to get any learning at all. With a separate embedding for each of the 256 possible entries, models stayed at chance for the 2,500 steps we tried, so the experiment builds each entry's embedding from a source-node part and a target-node part. It also sets `qk_gain`, a learnable scale after QK-norm. Without it, QK-norm limits how sharply small attention heads can focus on one token.
 
 ## Limitations
 
 - Early exit (`exit_tol`) stops looping once the hidden state stops changing. It is decided for the whole batch rather than per token, and it cannot be used with the KV cache.
-- The mixture of experts loops over experts in Python. It is easy to read but slow.
-- In the mixture-of-experts model, the hidden state kept moving after the predictions had settled, so early exit rarely triggers. Checking whether the predictions stop changing would work better.
-- All results here come from tiny models on a CPU.
+- The mixture of experts loops over experts in Python, which is slow.
+- In the mixture-of-experts model, the hidden state kept changing after the predictions had stopped changing, so early exit rarely triggered. Checking the predictions instead of the hidden state would work better.
+- All results come from small models trained on a CPU.
